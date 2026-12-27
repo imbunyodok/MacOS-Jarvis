@@ -1,0 +1,1550 @@
+Jarvis — full source
+Every file that makes up the voice assistant, copy-paste ready. Save each block to the path in its heading (plists go in ~/Library/LaunchAgents/), then compile the two Swift files and load the agents:
+
+swiftc -O -o notch_pill notch_pill.swift
+swiftc -O -o jarvis_hotkey hotkey.swift
+for p in voice pill freq hotkey; do launchctl unload ~/Library/LaunchAgents/ai.openjarvis.$p.plist 2>/dev/null; launchctl load ~/Library/LaunchAgents/ai.openjarvis.$p.plist; done
+jarvis-voice.py
+#!/usr/bin/env python3
+"""Jarvis always-on voice loop.
+
+Records from the default microphone in a loop, transcribes with
+faster-whisper (local), asks OpenJarvis for a reply, and speaks it back with
+Kokoro TTS (local). Runs detached; logs to ~/.openjarvis/voice-loop/voice.log.
+
+Stop it with:  jarvis-voice stop   (or pkill -f jarvis-voice.py)
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import re
+import os
+import queue
+import sys
+import time
+import warnings
+
+warnings.filterwarnings("ignore")
+
+LOG_PATH = os.path.expanduser("~/.openjarvis/voice-loop/voice.log")
+PACK_DIR = os.path.expanduser("~/.openjarvis/voice-loop/pack/sounds")
+PACK_VOICE = os.environ.get("JARVIS_PACK_VOICE", "1") != "0"
+ACTIONS = os.environ.get("JARVIS_ACTIONS", "1") != "0"
+SETTINGS_PATH = os.path.expanduser("~/.openjarvis/voice-loop/settings.json")
+
+
+SPEAK_FLAG = os.path.expanduser("~/.openjarvis/voice-loop/speaking.flag")
+
+
+def speaking(on: bool) -> None:
+    """Show/hide the notch pill (the Swift helper watches this file)."""
+    try:
+        if on:
+            open(SPEAK_FLAG, "w").close()
+        elif os.path.exists(SPEAK_FLAG):
+            os.remove(SPEAK_FLAG)
+    except Exception:
+        pass
+
+
+WAIT_FLAG = os.path.expanduser("~/.openjarvis/voice-loop/waiting.flag")
+HOTKEY_FLAG = os.path.expanduser("~/.openjarvis/voice-loop/hotkey.flag")
+
+
+def hotkey_pressed() -> bool:
+    """True once if the global ⌘J listener has fired since last check."""
+    try:
+        if os.path.exists(HOTKEY_FLAG):
+            os.remove(HOTKEY_FLAG)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def waiting(on: bool) -> None:
+    """Tell the pill we are waiting for the user's question (it stays up)."""
+    try:
+        if on:
+            open(WAIT_FLAG, "w").close()
+        elif os.path.exists(WAIT_FLAG):
+            os.remove(WAIT_FLAG)
+    except Exception:
+        pass
+
+
+def setting(key: str, default: bool = True) -> bool:
+    """Read a live toggle from settings.json (falls back to the env default)."""
+    try:
+        import json as _json
+
+        with open(SETTINGS_PATH) as fh:
+            data = _json.load(fh)
+        if key in data:
+            return bool(data[key])
+    except Exception:
+        pass
+    return default
+
+# ── tunables ────────────────────────────────────────────────────────────────
+WAKE_WORD = os.environ.get("JARVIS_VOICE_WAKE", "jarvis")   # "" = answer everything
+# Common Whisper mishearings of "jarvis" so the wake word still fires.
+WAKE_VARIANTS = (
+    "jarvis", "jarvas", "jervis", "jarves", "jarvid", "javis",
+    "jarvus", "charvis", "jarvi", "jervas", "jervis", "jarvez",
+)
+VOICE_ID = os.environ.get("JARVIS_VOICE_ID", "bm_george")   # British male (Kokoro)
+SPEED = float(os.environ.get("JARVIS_VOICE_SPEED", "0.95"))
+MODEL_NAME = os.environ.get("JARVIS_VOICE_MODEL", "")        # "" = config default
+STT_MODEL = os.environ.get("JARVIS_STT_MODEL", "small.en")
+
+
+_LOG_LOCK = None
+
+
+def log(msg: str) -> None:
+    """Write one line to the log file and stdout (single writer: the file)."""
+    global _LOG_LOCK
+    import threading
+
+    if _LOG_LOCK is None:
+        _LOG_LOCK = threading.Lock()
+    line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
+    with _LOG_LOCK:
+        try:
+            with open(LOG_PATH, "a") as fh:
+                fh.write(line + "\n")
+        except OSError:
+            pass
+
+
+_MARKUP = re.compile(r"[*_`~#>|\[\]{}()]+")
+_URL = re.compile(r"https?://\S+")
+_EMOJI = re.compile(
+    "["
+    "\U0001F300-\U0001FAFF"
+    "\U00002600-\U000027BF"
+    "\U0001F000-\U0001F2FF"
+    "\u2190-\u21FF\u2B00-\u2BFF"
+    "]+",
+    flags=re.UNICODE,
+)
+
+
+def clean_for_speech(text: str) -> str:
+    """Strip markdown, bullets, links, emoji and symbols so TTS reads plain sentences."""
+    t = text
+    t = re.sub(r"```.*?```", " ", t, flags=re.S)          # code blocks
+    t = re.sub(r"`([^`]*)`", r"\1", t)                     # inline code
+    t = _URL.sub(" ", t)
+    t = re.sub(r"^\s*[-*+•]\s+", "", t, flags=re.M)       # bullets
+    t = re.sub(r"^\s*\d+[.)]\s+", "", t, flags=re.M)     # numbered lists
+    t = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", t)    # md links
+    t = _MARKUP.sub(" ", t)
+    t = _EMOJI.sub(" ", t)
+    t = re.sub(r"\s+", " ", t)
+    t = re.sub(r"\s+([.,!?;:])", r"\1", t)
+    return t.strip()
+
+
+_SENTENCE = re.compile(r"(?<=[.!?])\s+")
+
+
+def sentences(text: str) -> list[str]:
+    """Group sentences into ~2-sentence chunks so speech flows without gaps.
+
+    Kokoro synthesizes a whole chunk at once; short per-sentence chunks add an
+    audible pause between every sentence, so we keep them long.
+    """
+    parts = [p.strip() for p in _SENTENCE.split(text) if p.strip()]
+    out: list[str] = []
+    buf = ""
+    for p in parts:
+        buf = (buf + " " + p).strip()
+        if len(buf) >= 180:
+            out.append(buf)
+            buf = ""
+    if buf:
+        if out and len(buf) < 60:
+            out[-1] = out[-1] + " " + buf
+        else:
+            out.append(buf)
+    return out or ([text] if text.strip() else [])
+
+
+# ── J.A.R.V.I.S. sound pack (openpeon-jarvis) ───────────────────────────────
+# Acknowledge lines the pack ships, used instead of synthesizing "Yes?".
+_PACK_ACK = [f"acknowledge_{i}.mp3" for i in range(1, 9)]
+_pack_ack_idx = 0
+
+
+def _play_file(path: str) -> bool:
+    """Play an audio file through the default output; returns True on success."""
+    import subprocess
+
+    if not os.path.exists(path):
+        return False
+    try:
+        subprocess.run(["afplay", path], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    except Exception:
+        return False
+
+
+def pack_ack() -> bool:
+    """Play one of the pack's acknowledge lines (JARVIS voice), cycling through them."""
+    global _pack_ack_idx
+    if not PACK_VOICE or not setting("pack_voice", True):
+        return False
+    name = _PACK_ACK[_pack_ack_idx % len(_PACK_ACK)]
+    _pack_ack_idx += 1
+    return _play_file(os.path.join(PACK_DIR, name))
+
+
+def pack_speak(text: str) -> bool:
+    """Speak a reply with the pack when the reply is close to one of its lines.
+
+    The pack only has 45 fixed lines, so anything else falls through to TTS.
+    """
+    import difflib
+    import json
+
+    try:
+        with open(os.path.join(os.path.dirname(PACK_DIR), "openpeon.json")) as fh:
+            data = json.load(fh)
+    except OSError:
+        return False
+
+    low = text.lower()
+    for cat in data.get("categories", {}).values():
+        for snd in cat.get("sounds", []):
+            label = (snd.get("label") or "").lower()
+            if not label:
+                continue
+            if label in low or difflib.SequenceMatcher(None, label, low).ratio() > 0.72:
+                if _play_file(os.path.join(PACK_DIR, os.path.basename(snd["file"]))):
+                    return True
+    return False
+
+
+# ── computer actions ────────────────────────────────────────────────────────
+# The model may reply with an ACTION line to act on this Mac:
+#   ACTION: shell | ls ~/Desktop
+#   ACTION: imessage | +15551234567 | Hello there
+# The action runs, its output is fed back to the model, and the model then
+# answers in plain words (which get spoken).
+# The action line plus any continuation lines up to a blank line, so a model
+# that splits an imessage across lines is still handled.
+_ACTION_RE = re.compile(
+    r"^\s*ACTION\s*:\s*(.+?)(?=\n\s*\n|\Z)", re.IGNORECASE | re.MULTILINE | re.DOTALL
+)
+
+ACTION_PROMPT = """\
+You are Jarvis, a voice assistant running on the user's own Mac.
+
+Rules for actions (use them ONLY when the user actually asks you to do
+something on this computer or look something up):
+- To run a shell command:  ACTION: shell | <command>
+- To send a text:          ACTION: imessage | <name or number> | <text>
+- To look up a contact:    ACTION: contacts | <name>
+- To list contacts:        ACTION: contacts_list
+- To get the date/time:    ACTION: time
+- To get news:             ACTION: news | <topic>
+- To get a stock quote:    ACTION: stock | <ticker>
+
+Whenever the user asks about the time, the date, news or a stock price you
+MUST use the matching action above — never answer those from memory.
+Put the whole action on ONE line with pipes.
+
+IMPORTANT: For ordinary questions (facts, explanations, math, general
+knowledge, opinions) DO NOT use an action at all. Just answer in one or two
+short plain sentences. Do not use shell for arithmetic. Do not use
+contacts_list unless the user asks about contacts.
+
+Your reply is read aloud. Answer directly — NEVER repeat or restate the
+user's question first. Start with the answer itself. No markdown, no lists,
+no symbols.
+"""
+
+
+def run_action(line: str) -> str:
+    """Execute one ACTION line and return the result text."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "jarvis_actions", os.path.join(os.path.dirname(__file__), "jarvis-actions.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # The model sometimes adds commentary after the action on the next line;
+    # keep only the first line unless the action is an imessage (which may
+    # legitimately wrap).
+    raw_lines = [x.strip() for x in line.splitlines() if x.strip()]
+    line = raw_lines[0] if raw_lines else ""
+    if line.lower().startswith("imessage"):
+        line = " ".join(raw_lines)
+    parts = [p.strip() for p in line.split("|", 2)]
+    kind = parts[0].lower()
+    if kind == "shell" and len(parts) >= 2:
+        cmd = parts[1]
+        if len(parts) >= 3:
+            cmd = cmd + " | " + parts[2]
+        log(f"action: shell {cmd[:120]!r}")
+        return mod.shell(cmd)
+    if kind == "imessage" and len(parts) >= 3:
+        if not setting("imessage", True):
+            return "iMessage sending is turned off in settings"
+        recipient = parts[1]
+        # allow "imessage | <contact name> | text" — resolve names to numbers
+        if not any(ch.isdigit() for ch in recipient) and "@" not in recipient:
+            import importlib.util as _iu
+
+            cspec = _iu.spec_from_file_location(
+                "jarvis_contacts",
+                os.path.join(os.path.dirname(__file__), "jarvis-contacts.py"))
+            cmod = _iu.module_from_spec(cspec)
+            cspec.loader.exec_module(cmod)
+            resolved = cmod.resolve(recipient)
+            if resolved:
+                log(f"contact {recipient!r} -> {resolved!r}")
+                recipient = resolved
+            else:
+                return f"no contact found named {recipient!r}"
+        log(f"action: imessage -> {recipient!r}")
+        return mod.imessage(recipient, parts[2])
+
+    if kind == "time":
+        import importlib.util as _iu
+
+        aspec = _iu.spec_from_file_location(
+            "jarvis_actions2",
+            os.path.join(os.path.dirname(__file__), "jarvis-actions.py"))
+        amod = _iu.module_from_spec(aspec)
+        aspec.loader.exec_module(amod)
+        log("action: time")
+        return amod.now()
+
+    if kind == "news":
+        import importlib.util as _iu
+
+        aspec = _iu.spec_from_file_location(
+            "jarvis_actions2",
+            os.path.join(os.path.dirname(__file__), "jarvis-actions.py"))
+        amod = _iu.module_from_spec(aspec)
+        aspec.loader.exec_module(amod)
+        topic = parts[1] if len(parts) >= 2 else ""
+        log(f"action: news {topic[:60]!r}")
+        return amod.news(topic)
+
+    if kind == "stock" and len(parts) >= 2:
+        import importlib.util as _iu
+
+        aspec = _iu.spec_from_file_location(
+            "jarvis_actions2",
+            os.path.join(os.path.dirname(__file__), "jarvis-actions.py"))
+        amod = _iu.module_from_spec(aspec)
+        aspec.loader.exec_module(amod)
+        log(f"action: stock {parts[1][:30]!r}")
+        return amod.stock(parts[1])
+
+    if kind in ("contacts", "contact") and len(parts) >= 2:
+        if not setting("contacts", True):
+            return "contacts access is turned off in settings"
+        import importlib.util as _iu
+
+        cspec = _iu.spec_from_file_location(
+            "jarvis_contacts",
+            os.path.join(os.path.dirname(__file__), "jarvis-contacts.py"))
+        cmod = _iu.module_from_spec(cspec)
+        cspec.loader.exec_module(cmod)
+        log(f"action: contacts lookup {parts[1][:60]!r}")
+        hits = cmod.find(parts[1])
+        if not hits:
+            return f"no contact matching {parts[1]!r}"
+        return "\n".join(f"{n} | {p} | {e}" for n, p, e in hits[:10])
+
+    if kind in ("contacts_list", "contact_list"):
+        if not setting("contacts", True):
+            return "contacts access is turned off in settings"
+        import importlib.util as _iu
+
+        cspec = _iu.spec_from_file_location(
+            "jarvis_contacts",
+            os.path.join(os.path.dirname(__file__), "jarvis-contacts.py"))
+        cmod = _iu.module_from_spec(cspec)
+        cspec.loader.exec_module(cmod)
+        log("action: contacts list")
+        return "\n".join(f"{n} | {p}" for n, p, _e in cmod.all_contacts()[:200])
+    # Model wrote "ACTION: <command>" with no kind — treat it as a shell command.
+    log(f"action: shell {line[:120]!r}")
+    return mod.shell(line)
+
+
+def build_ask():
+    """Return a callable text -> reply text, using OpenJarvis itself."""
+    from openjarvis.core.config import load_config
+    from openjarvis.system.builder import SystemBuilder
+
+    config = load_config()
+    system = SystemBuilder(config).build()
+
+    from openjarvis.core.types import Message, Role
+    from openjarvis.engine import get_engine
+
+    _engine_key, engine = get_engine(config)
+    _model = os.environ.get("JARVIS_MODEL", "qwen3.5:4b")
+
+    history: list = []          # Message objects, oldest first
+    MAX_TURNS = 12              # ~6 exchanges kept in context
+
+    def ask(text: str, system_prompt: str | None = None) -> str:
+        # Talk to the engine directly so the system prompt is honoured
+        # (the SimpleAgent path drops caller-supplied system prompts).
+        msgs: list = []
+        if system_prompt:
+            msgs.append(Message(role=Role.SYSTEM, content=system_prompt))
+        if setting("conversation", True):
+            msgs.extend(history[-MAX_TURNS * 2:])
+        msgs.append(Message(role=Role.USER, content=text))
+        try:
+            result = engine.generate(msgs, model=_model, max_tokens=1024)
+        except Exception:
+            result = system.ask(text, max_tokens=1024,
+                                prior_messages=list(history[-MAX_TURNS * 2:]))
+        reply = ""
+        if isinstance(result, dict):
+            reply = str(result.get("content", "") or "").strip()
+        else:
+            reply = str(result or "").strip()
+        if reply:
+            history.append(Message(role=Role.USER, content=text))
+            history.append(Message(role=Role.ASSISTANT, content=reply))
+            del history[: max(0, len(history) - MAX_TURNS * 2)]
+        return reply
+
+    def reset() -> None:
+        history.clear()
+
+    ask.close = system.close  # type: ignore[attr-defined]
+    ask.reset = reset         # type: ignore[attr-defined]
+    return ask
+
+
+def record_interruptible(*, sample_rate: int = 16000, silence_threshold: int = 180,
+                         silence_seconds: float = 1.2,
+                         startup_silence_seconds: float = 3.0,
+                         max_seconds: float = 30.0) -> bytes | None:
+    """Same as voice_io.record_until_silence, but returns None if the ⌘J
+    hotkey flag appears while recording (so a second press cancels the listen).
+    """
+    import io as _io
+    import wave
+
+    import numpy as np
+    import sounddevice as sd
+
+    chunk = 1024
+    chunks_per_second = sample_rate / chunk
+    silence_chunks = int(silence_seconds * chunks_per_second)
+    startup_chunks = max(1, int(startup_silence_seconds * chunks_per_second))
+    max_chunks = int(max_seconds * chunks_per_second)
+
+    frames: list = []
+    silence = 0
+    has_speech = False
+
+    with sd.RawInputStream(samplerate=sample_rate, channels=1, dtype="int16",
+                           blocksize=chunk) as stream:
+        for i in range(max_chunks):
+            if hotkey_pressed():
+                return None
+            raw, _ = stream.read(chunk)
+            data = bytes(raw)
+            frames.append(data)
+            amp = float(np.sqrt((np.frombuffer(data, dtype=np.int16).astype(np.float32) ** 2).mean()))
+            if amp > silence_threshold:
+                has_speech = True
+                silence = 0
+            elif not has_speech and i >= startup_chunks:
+                # nothing said within the startup window — give up
+                break
+            elif has_speech:
+                silence += 1
+                if silence >= silence_chunks:
+                    break
+            if i >= max_chunks - 1:
+                break
+
+    if not has_speech:
+        return b""
+
+    buf = _io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sample_rate)
+        w.writeframes(b"".join(frames))
+    return buf.getvalue()
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--once", action="store_true", help="one turn, then exit")
+    args = ap.parse_args()
+
+    from openjarvis.speech.faster_whisper import FasterWhisperBackend
+    from openjarvis.speech.kokoro_tts import KokoroTTSBackend
+    from openjarvis.speech.voice_io import play_wav, record_until_silence
+
+    log("starting: loading speech models…")
+    stt = FasterWhisperBackend(model_size=STT_MODEL)
+    tts = KokoroTTSBackend()
+    log("speech models ready; warming TTS…")
+    try:
+        tts.synthesize("Ready.", voice_id=VOICE_ID, speed=SPEED)
+    except Exception as exc:
+        log(f"TTS warmup failed: {exc!r}")
+
+    ask = build_ask()
+
+    def ack():
+        """Signal that we heard the wake word — show the pill, say nothing."""
+        waiting(True)
+
+    log(f"listening (wake word: {WAKE_WORD!r})")
+
+    hotkey_armed = False
+
+    while True:
+        if hotkey_pressed():
+            hotkey_armed = True
+            log("hotkey ⌘J — listening for a command")
+            waiting(True)
+        try:
+            log("listening…")
+            audio = record_interruptible(
+                silence_threshold=180,
+                silence_seconds=1.2,
+                startup_silence_seconds=3.0,
+                max_seconds=30,
+            )
+        except KeyboardInterrupt:
+            log("stopped")
+            return 0
+        except Exception as exc:
+            log(f"mic error: {exc!r}")
+            time.sleep(2)
+            continue
+        if audio is None:
+            # ⌘J pressed while recording — cancel this listen
+            hotkey_armed = False
+            waiting(False)
+            log("hotkey ⌘J — cancelled listening")
+            continue
+
+        try:
+            result = stt.transcribe(audio, format="wav")
+            text = (result.text or "").strip()
+        except Exception as exc:
+            log(f"transcribe error: {exc!r}")
+            continue
+
+        if not text:
+            continue
+        log(f"heard: {text}")
+
+        if hotkey_armed:
+            hotkey_armed = False
+        elif WAKE_WORD and setting("wake_word", True):
+            low = text.lower()
+            hit = next((v for v in WAKE_VARIANTS if v in low), None)
+            if hit is None:
+                log("(no wake word — ignoring)")
+                continue
+            text = low.split(hit, 1)[1].strip(" ,.:;!?") or text
+
+        if text.lower() in {"stop", "exit", "quit", "shut down"}:
+            log("stop command heard — exiting")
+            return 0
+
+        if text.lower() in {"new conversation", "forget everything", "reset conversation", "start over"}:
+            try:
+                ask.reset()
+            except Exception:
+                pass
+            log("conversation history cleared")
+            ack()
+            continue
+
+        ack()
+        log("thinking…")
+        try:
+            reply = ask(text, system_prompt=ACTION_PROMPT if ACTIONS else None)
+        except Exception as exc:
+            log(f"ask error: {exc!r}")
+            continue
+
+        if ACTIONS and setting("actions", True):
+            for _ in range(3):          # up to 3 actions per turn
+                m = _ACTION_RE.search(reply or "")
+                if not m:
+                    break
+                result = run_action(m.group(1))
+                log(f"action result: {result[:200]!r}")
+                try:
+                    reply = ask(
+                        f"You ran the action. Result:\n{result}\n\n"
+                        f"Now answer the user in one or two plain sentences.",
+                        system_prompt=ACTION_PROMPT,
+                    )
+                except Exception as exc:
+                    log(f"ask-after-action error: {exc!r}")
+                    reply = "I ran it, but couldn't form a reply."
+                    break
+
+        if not reply:
+            reply = "I didn't get an answer for that."
+        log(f"reply: {reply[:400]}")
+
+        spoken = clean_for_speech(reply)
+        if not spoken:
+            continue
+        log(f"SPEAK: {spoken[:160]!r}")
+        waiting(False)
+        speaking(True)
+        try:
+            if PACK_VOICE and setting("pack_voice", True) and pack_speak(spoken):
+                pass
+            else:
+                for sentence in sentences(spoken):
+                    try:
+                        res = tts.synthesize(sentence, voice_id=VOICE_ID, speed=SPEED)
+                        play_wav(res.audio)
+                    except Exception as exc:
+                        log(f"speak error: {exc!r}")
+                        break
+        finally:
+            speaking(False)
+
+        if args.once:
+            try:
+                ask.close()
+            except Exception:
+                pass
+            return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+jarvis-actions.py
+#!/usr/bin/env python3
+"""Jarvis computer actions — run shell commands and send iMessages.
+
+Called from jarvis-voice.py when the model replies with an ACTION line.
+Also usable from the shell:
+
+    jarvis-actions.py shell "ls ~/Desktop"
+    jarvis-actions.py imessage +15551234567 "Hello from Jarvis"
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+
+
+def shell(command: str, timeout: int = 60) -> str:
+    """Run a shell command on this Mac and return its output (or error text)."""
+    try:
+        r = subprocess.run(command, shell=True, capture_output=True, text=True,
+                           timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return f"[timeout after {timeout}s]"
+    except Exception as exc:
+        return f"[error: {exc}]"
+    out = (r.stdout or "") + (("\n" + r.stderr) if r.stderr else "")
+    out = out.strip()
+    if r.returncode != 0:
+        out = (out + f"\n[exit {r.returncode}]").strip()
+    return out[:4000] if out else "(no output)"
+
+
+def now() -> str:
+    """Current local date and time on this Mac."""
+    import datetime
+    d = datetime.datetime.now().astimezone()
+    return d.strftime("%A, %B %d, %Y at %I:%M %p %Z").replace(" 0", " ")
+
+
+def news(topic: str = "", limit: int = 6) -> str:
+    """Headlines from Google News RSS (no API key)."""
+    import urllib.parse
+    import urllib.request
+    import xml.etree.ElementTree as ET
+
+    q = topic.strip()
+    if q:
+        url = ("https://news.google.com/rss/search?q="
+               + urllib.parse.quote(q) + "&hl=en-US&gl=US&ceid=US:en")
+    else:
+        url = "https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        raw = urllib.request.urlopen(req, timeout=20).read()
+        root = ET.fromstring(raw)
+    except Exception as exc:
+        return f"[news fetch failed: {exc}]"
+    items = root.findall(".//item")[:limit]
+    if not items:
+        return "[no headlines found]"
+    out = []
+    for it in items:
+        title = (it.findtext("title") or "").strip()
+        src = it.find("source")
+        name = src.text if src is not None else ""
+        out.append(f"{title}" + (f" ({name})" if name else ""))
+    return "\n".join(out)
+
+
+def stock(symbol: str) -> str:
+    """Latest quote for a ticker (Yahoo Finance chart endpoint, no key)."""
+    import json
+    import urllib.request
+
+    sym = symbol.strip().upper()
+    url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}"
+           "?range=1d&interval=1d")
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        data = json.load(urllib.request.urlopen(req, timeout=20))
+        meta = data["chart"]["result"][0]["meta"]
+    except Exception as exc:
+        return f"[quote failed for {sym}: {exc}]"
+    price = meta.get("regularMarketPrice")
+    prev = meta.get("chartPreviousClose") or meta.get("previousClose")
+    cur = meta.get("currency", "USD")
+    name = meta.get("shortName") or meta.get("symbol") or sym
+    if price is None:
+        return f"[no price for {sym}]"
+    change = ""
+    if prev:
+        diff = price - prev
+        pct = diff / prev * 100
+        change = f", {'+' if diff >= 0 else ''}{diff:.2f} ({pct:+.2f}%)"
+    return f"{name} ({sym}): {price:.2f} {cur}{change}"
+
+
+def _escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def imessage(recipient: str, message: str) -> str:
+    """Send an iMessage (or SMS via Messages) to a phone number or email."""
+    r = _escape(recipient)
+    b = _escape(message)
+    script = (
+        'tell application "Messages"\n'
+        "  set targetService to 1st account whose service type = iMessage\n"
+        f'  set targetBuddy to participant "{r}" of targetService\n'
+        f'  send "{b}" to targetBuddy\n'
+        "end tell"
+    )
+    try:
+        p = subprocess.run(["osascript", "-e", script], capture_output=True,
+                           text=True, timeout=30)
+    except Exception as exc:
+        return f"[error: {exc}]"
+    if p.returncode != 0:
+        return f"[imessage failed: {(p.stderr or '').strip()}]"
+    return f"sent to {recipient}"
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "shell":
+        print(shell(" ".join(sys.argv[2:])))
+    elif len(sys.argv) >= 4 and sys.argv[1] == "imessage":
+        print(imessage(sys.argv[2], " ".join(sys.argv[3:])))
+    elif len(sys.argv) >= 2 and sys.argv[1] == "time":
+        print(now())
+    elif len(sys.argv) >= 2 and sys.argv[1] == "news":
+        print(news(" ".join(sys.argv[2:])))
+    elif len(sys.argv) >= 3 and sys.argv[1] == "stock":
+        print(stock(" ".join(sys.argv[2:])))
+    else:
+        print(__doc__)
+jarvis-contacts.py
+#!/usr/bin/env python3
+"""Look up macOS Contacts for Jarvis.
+
+    jarvis-contacts.py list [--limit N]
+    jarvis-contacts.py find <name>
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+
+SCRIPT = r'''
+tell application "Contacts"
+    set out to ""
+    repeat with p in (every person)
+        set nm to (name of p) as text
+        if nm is missing value then set nm to ""
+        set nums to ""
+        repeat with ph in (phones of p)
+            set v to (value of ph) as text
+            if v is not missing value then set nums to nums & v & " ; "
+        end repeat
+        set mails to ""
+        repeat with em in (emails of p)
+            set v to (value of em) as text
+            if v is not missing value then set mails to mails & v & " ; "
+        end repeat
+        set out to out & nm & " | " & nums & " | " & mails & linefeed
+    end repeat
+    return out
+end tell
+'''
+
+
+def all_contacts(timeout: int = 60) -> list[tuple[str, str, str]]:
+    """Return [(name, phones, emails)] from the macOS Contacts app."""
+    try:
+        r = subprocess.run(["osascript", "-e", SCRIPT], capture_output=True,
+                           text=True, timeout=timeout)
+    except Exception:
+        return []
+    if r.returncode != 0:
+        return []
+    out = []
+    for line in (r.stdout or "").splitlines():
+        if not line.strip():
+            continue
+        parts = line.split(" | ")
+        name = parts[0].strip()
+        phones = parts[1].strip() if len(parts) > 1 else ""
+        emails = parts[2].strip() if len(parts) > 2 else ""
+        if name or phones:
+            out.append((name, phones, emails))
+    return out
+
+
+def find(name: str) -> list[tuple[str, str, str]]:
+    """Contacts whose name contains *name* (case-insensitive)."""
+    q = name.lower().strip()
+    return [c for c in all_contacts() if q in c[0].lower()]
+
+
+def resolve(name: str) -> str | None:
+    """Best phone/email for a contact name, for imessage()."""
+    hits = find(name)
+    if not hits:
+        return None
+    _, phones, emails = hits[0]
+    for part in (phones, emails):
+        for v in part.split(";"):
+            v = v.strip()
+            if v:
+                return v
+    return None
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "list":
+        for nm, ph, em in all_contacts():
+            print(f"{nm} | {ph} | {em}")
+    elif len(sys.argv) >= 3 and sys.argv[1] == "find":
+        for nm, ph, em in find(" ".join(sys.argv[2:])):
+            print(f"{nm} | {ph} | {em}")
+    else:
+        print(__doc__)
+freq_tap.py
+#!/usr/bin/env python3
+"""Spectrum tap — turns whatever is audible into a tiny 8-band spectrum file
+the notch pill reads.
+
+Writes ~/.openjarvis/voice-loop/spectrum.json every ~50 ms:
+    {"bands": [0.0 .. 1.0] x 8, "level": 0.0 .. 1.0}
+
+Only writes while Jarvis is active (speaking.flag or waiting.flag exists) so
+it is not running a capture stream all day.
+
+Usage: python freq_tap.py
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+
+DIR = os.path.expanduser("~/.openjarvis/voice-loop")
+SPEC_PATH = os.path.join(DIR, "spectrum.json")
+FLAGS = [os.path.join(DIR, "speaking.flag"), os.path.join(DIR, "waiting.flag")]
+
+BANDS = 8
+RATE = 16000
+CHUNK = 1024
+
+
+def active() -> bool:
+    return any(os.path.exists(f) for f in FLAGS)
+
+
+def main() -> int:
+    try:
+        import numpy as np
+        import sounddevice as sd
+    except Exception as exc:
+        print(f"freq_tap: missing deps: {exc}", file=sys.stderr)
+        return 1
+
+    win = np.hanning(CHUNK)
+    freqs = np.fft.rfftfreq(CHUNK, 1.0 / RATE)
+    # log-spaced band edges from 60 Hz to 7 kHz
+    edges = np.logspace(np.log10(60), np.log10(7000), BANDS + 1)
+    band_idx = []
+    for i in range(BANDS):
+        lo, hi = edges[i], edges[i + 1]
+        idx = np.where((freqs >= lo) & (freqs < hi))[0]
+        band_idx.append(idx if len(idx) else np.array([1]))
+
+    stream = sd.InputStream(samplerate=RATE, channels=1, dtype="float32",
+                            blocksize=CHUNK, latency="low")
+    stream.start()
+
+    smooth = np.zeros(BANDS)
+    last_write = 0.0
+    try:
+        while True:
+            if not active():
+                # idle: keep the file at zero once, then sleep cheaply
+                if os.path.exists(SPEC_PATH):
+                    try:
+                        os.remove(SPEC_PATH)
+                    except Exception:
+                        pass
+                time.sleep(0.1)
+                continue
+
+            data, _ = stream.read(CHUNK)
+            x = np.asarray(data, dtype=np.float32).reshape(-1)[:CHUNK]
+            if len(x) < CHUNK:
+                x = np.pad(x, (0, CHUNK - len(x)))
+            spec = np.abs(np.fft.rfft(x * win))
+            bands = np.array([spec[idx].mean() for idx in band_idx], dtype=np.float32)
+
+            # normalise with a soft gain, then smooth for a calm display
+            gain = 12.0
+            norm = np.clip(bands * gain, 0.0, 1.0)
+            smooth = smooth * 0.6 + norm * 0.4
+            level = float(min(1.0, np.sqrt(np.mean(x * x)) * 8.0))
+
+            now = time.time()
+            if now - last_write > 0.045:
+                last_write = now
+                try:
+                    tmp = SPEC_PATH + ".tmp"
+                    with open(tmp, "w") as fh:
+                        json.dump({"bands": [round(float(b), 3) for b in smooth],
+                                   "level": round(level, 3)}, fh)
+                    os.replace(tmp, SPEC_PATH)
+                except Exception:
+                    pass
+    finally:
+        try:
+            stream.stop()
+            stream.close()
+        except Exception:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+notch_pill.swift
+import Cocoa
+
+// Jarvis arc reactor — a small always-on-top window at the centre of the
+// screen showing a detailed, animated arc-reactor: concentric rings, a ring of
+// radial coils (the segmented coil teeth of Tony Stark's reactor),
+// counter-rotating dashed rings, orbiting nodes, a volumetric halo and a
+// pulsing white-hot core, with "J.A.R.V.I.S." in a light-blue glowing font.
+//
+// Driven by two flag files in ~/.openjarvis/voice-loop/:
+//   speaking.flag  -> Jarvis is talking (fast, bright animation)
+//   waiting.flag   -> Jarvis is waiting for the user's question (calm animation)
+// Either flag existing means the pill is visible.
+
+let flagPath = NSString(string: "~/.openjarvis/voice-loop/speaking.flag").expandingTildeInPath
+let waitPath = NSString(string: "~/.openjarvis/voice-loop/waiting.flag").expandingTildeInPath
+
+let pillW: CGFloat = 340
+let pillH: CGFloat = 200
+let ringCenter = NSPoint(x: pillW / 2, y: 120)   // view coords (origin bottom-left)
+let coreR: CGFloat = 15
+
+func fileExists(_ p: String) -> Bool { FileManager.default.fileExists(atPath: p) }
+
+// palette
+let cBlue = CGColor(red: 0.30, green: 0.78, blue: 1.00, alpha: 1.0)
+let cPale = CGColor(red: 0.78, green: 0.95, blue: 1.00, alpha: 1.0)
+let cTrack = CGColor(red: 0.14, green: 0.32, blue: 0.42, alpha: 0.50)
+
+let specPath = NSString(string: "~/.openjarvis/voice-loop/spectrum.json").expandingTildeInPath
+
+class ReactorView: NSView {
+    var t: CGFloat = 0            // animation clock (seconds)
+    var intensity: CGFloat = 0    // 0..1 target intensity
+    var level: CGFloat = 0        // smoothed intensity
+    var bands: [CGFloat] = Array(repeating: 0, count: 8)   // live spectrum 0..1
+    var bandsSmooth: [CGFloat] = Array(repeating: 0, count: 8)
+    var micLevel: CGFloat = 0
+
+    func loadSpectrum() {
+        guard let data = FileManager.default.contents(atPath: specPath),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return }
+        if let b = obj["bands"] as? [NSNumber] {
+            for i in 0..<min(8, b.count) { bands[i] = CGFloat(truncating: b[i]) }
+        }
+        if let l = obj["level"] as? NSNumber { micLevel = CGFloat(truncating: l) }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let body = CGPath(roundedRect: bounds, cornerWidth: 22, cornerHeight: 22,
+                          transform: nil)
+
+        // ── dark glass body ────────────────────────────────────────────────
+        ctx.saveGState()
+        ctx.addPath(body)
+        ctx.setFillColor(CGColor(red: 0.02, green: 0.05, blue: 0.08, alpha: 0.92))
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        // ── rim glow (brighter while speaking) ─────────────────────────────
+        let rimA = 0.45 + 0.5 * level
+        ctx.saveGState()
+        ctx.addPath(body)
+        ctx.setStrokeColor(CGColor(red: 0.26, green: 0.78, blue: 1.0, alpha: rimA))
+        ctx.setLineWidth(1.2)
+        ctx.setShadow(offset: .zero, blur: 9 + 12 * level,
+                      color: CGColor(red: 0.26, green: 0.78, blue: 1.0, alpha: rimA))
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        drawHalo(ctx)
+        drawReactor(ctx)
+        drawLabel(ctx)
+    }
+
+    // soft radial halo that breathes
+    func drawHalo(_ ctx: CGContext) {
+        let c = ringCenter
+        let breathe = 0.86 + 0.14 * sin(t * (1.1 + 2.2 * level))
+        let r = (coreR * 3.1 + 12) * breathe
+        let space = CGColorSpaceCreateDeviceRGB()
+        let colors = [
+            CGColor(red: 0.35, green: 0.80, blue: 1.0, alpha: 0.30 + 0.25 * level),
+            CGColor(red: 0.20, green: 0.55, blue: 0.85, alpha: 0.14 + 0.14 * level),
+            CGColor(red: 0.10, green: 0.30, blue: 0.55, alpha: 0.0),
+        ] as CFArray
+        if let g = CGGradient(colorsSpace: space, colors: colors, locations: [0, 0.5, 1]) {
+            ctx.saveGState()
+            ctx.drawRadialGradient(g, startCenter: c, startRadius: 0,
+                                   endCenter: c, endRadius: r, options: [])
+            ctx.restoreGState()
+        }
+    }
+
+    // thin full circle track
+    func track(_ ctx: CGContext, _ r: CGFloat, _ w: CGFloat, _ a: CGFloat = 0.5) {
+        ctx.saveGState()
+        ctx.setStrokeColor(cTrack.copy(alpha: a) ?? cTrack)
+        ctx.setLineWidth(w)
+        ctx.addArc(center: ringCenter, radius: r, startAngle: 0, endAngle: .pi * 2,
+                   clockwise: false)
+        ctx.strokePath()
+        ctx.restoreGState()
+    }
+
+    // ring of short radial ticks (the reactor's coil teeth)
+    func tickRing(_ ctx: CGContext, inner: CGFloat, outer: CGFloat,
+                  count: Int, rotation: CGFloat, alpha: CGFloat, width: CGFloat) {
+        let c = ringCenter
+        ctx.saveGState()
+        ctx.setLineCap(.round)
+        ctx.setLineWidth(width)
+        for k in 0..<count {
+            let a = rotation + CGFloat(k) * (2 * .pi / CGFloat(count))
+            let p0 = CGPoint(x: c.x + cos(a) * inner, y: c.y + sin(a) * inner)
+            let p1 = CGPoint(x: c.x + cos(a) * outer, y: c.y + sin(a) * outer)
+            let bright = 0.55 + 0.45 * abs(sin(a * 2 + t * 2))
+            ctx.setStrokeColor(cBlue.copy(alpha: alpha * bright) ?? cBlue)
+            ctx.setShadow(offset: .zero, blur: 5, color: cBlue)
+            ctx.move(to: p0)
+            ctx.addLine(to: p1)
+            ctx.strokePath()
+        }
+        ctx.restoreGState()
+    }
+
+    // dashed arc segments rotating
+    func dashedRing(_ ctx: CGContext, radius: CGFloat, width: CGFloat,
+                    dash: [CGFloat], phase: CGFloat, alpha: CGFloat, glow: Bool) {
+        ctx.saveGState()
+        ctx.setLineWidth(width)
+        ctx.setLineCap(.round)
+        ctx.setLineDash(phase: phase, lengths: dash)
+        ctx.setStrokeColor(cBlue.copy(alpha: alpha) ?? cBlue)
+        if glow {
+            ctx.setShadow(offset: .zero, blur: 7 + 6 * level, color: cBlue)
+        }
+        ctx.addArc(center: ringCenter, radius: radius, startAngle: 0, endAngle: .pi * 2,
+                   clockwise: false)
+        ctx.strokePath()
+        ctx.setLineDash(phase: 0, lengths: [])
+        ctx.restoreGState()
+    }
+
+
+    // thin arc segment helper (used for the radial "spokes" and arc brackets)
+    func arcSeg(_ ctx: CGContext, radius: CGFloat, from a0: CGFloat, to a1: CGFloat,
+                width: CGFloat, alpha: CGFloat, glow: Bool) {
+        ctx.saveGState()
+        ctx.setLineWidth(width)
+        ctx.setLineCap(.round)
+        ctx.setStrokeColor(cBlue.copy(alpha: alpha) ?? cBlue)
+        if glow { ctx.setShadow(offset: .zero, blur: 6 + 5 * level, color: cBlue) }
+        ctx.addArc(center: ringCenter, radius: radius, startAngle: a0, endAngle: a1,
+                   clockwise: false)
+        ctx.strokePath()
+        ctx.restoreGState()
+    }
+
+    // radial spokes running from an inner radius to an outer radius
+    func spokes(_ ctx: CGContext, inner: CGFloat, outer: CGFloat, count: Int,
+                rotation: CGFloat, alpha: CGFloat, width: CGFloat) {
+        let c = ringCenter
+        ctx.saveGState()
+        ctx.setLineCap(.round)
+        ctx.setLineWidth(width)
+        ctx.setStrokeColor(cBlue.copy(alpha: alpha) ?? cBlue)
+        ctx.setShadow(offset: .zero, blur: 4, color: cBlue)
+        for k in 0..<count {
+            let a = rotation + CGFloat(k) * (2 * .pi / CGFloat(count))
+            ctx.move(to: CGPoint(x: c.x + cos(a) * inner, y: c.y + sin(a) * inner))
+            ctx.addLine(to: CGPoint(x: c.x + cos(a) * outer, y: c.y + sin(a) * outer))
+            ctx.strokePath()
+        }
+        ctx.restoreGState()
+    }
+
+    // small glowing dot
+    func dot(_ ctx: CGContext, at p: CGPoint, radius: CGFloat, alpha: CGFloat, glow: CGFloat) {
+        ctx.saveGState()
+        ctx.setFillColor(cPale.copy(alpha: alpha) ?? cPale)
+        ctx.setShadow(offset: .zero, blur: glow, color: cBlue)
+        ctx.fillEllipse(in: CGRect(x: p.x - radius, y: p.y - radius,
+                                   width: radius * 2, height: radius * 2))
+        ctx.restoreGState()
+    }
+
+    // ring of arc "brackets" (short curved dashes at fixed angles)
+    func brackets(_ ctx: CGContext, radius: CGFloat, count: Int, span: CGFloat,
+                  rotation: CGFloat, width: CGFloat, alpha: CGFloat) {
+        for k in 0..<count {
+            let a0 = rotation + CGFloat(k) * (2 * .pi / CGFloat(count))
+            arcSeg(ctx, radius: radius, from: a0, to: a0 + span, width: width,
+                   alpha: alpha, glow: true)
+        }
+    }
+
+    // the triangular inner core of the Mark II reactor (three nested triangles)
+    func triangleCore(_ ctx: CGContext, r: CGFloat, rotation: CGFloat, width: CGFloat,
+                      alpha: CGFloat) {
+        let c = ringCenter
+        for pass in 0..<2 {
+            let rr = r * (pass == 0 ? 1.0 : 0.72)
+            let path = CGMutablePath()
+            for k in 0..<3 {
+                let a = rotation + CGFloat(k) * (2 * .pi / 3) - .pi / 2
+                let p = CGPoint(x: c.x + cos(a) * rr, y: c.y + sin(a) * rr)
+                if k == 0 { path.move(to: p) } else { path.addLine(to: p) }
+            }
+            path.closeSubpath()
+            ctx.saveGState()
+            ctx.addPath(path)
+            ctx.setLineWidth(width)
+            ctx.setLineJoin(.round)
+            ctx.setStrokeColor(cPale.copy(alpha: alpha * (pass == 0 ? 1.0 : 0.6)) ?? cPale)
+            ctx.setShadow(offset: .zero, blur: 8, color: cBlue)
+            ctx.strokePath()
+            ctx.restoreGState()
+        }
+    }
+
+    func drawReactor(_ ctx: CGContext) {
+        let c = ringCenter
+
+        // outer armour ring + inner tracks
+        track(ctx, coreR * 3.45, 0.8, 0.30)
+        track(ctx, coreR * 3.05, 1.0, 0.45)
+        track(ctx, coreR * 2.62, 1.4, 0.6)
+        track(ctx, coreR * 1.55, 1.2, 0.55)
+        track(ctx, coreR * 1.18, 1.0, 0.5)
+
+        // arc brackets on the outer armour
+        brackets(ctx, radius: coreR * 3.25, count: 8, span: 0.26,
+                 rotation: -t * 0.16, width: 1.8, alpha: 0.75)
+
+        // radial spokes between the armour and the coil ring
+        spokes(ctx, inner: coreR * 2.70, outer: coreR * 3.05, count: 12,
+               rotation: t * 0.12, alpha: 0.45, width: 1.0)
+
+        // counter-rotating dashed rings
+        dashedRing(ctx, radius: coreR * 2.82, width: 2.0,
+                   dash: [26, 16], phase: -t * 40, alpha: 0.85, glow: true)
+        dashedRing(ctx, radius: coreR * 2.35, width: 1.6,
+                   dash: [10, 12], phase: t * 30, alpha: 0.70, glow: false)
+
+        // coil teeth rings (two, counter-rotating)
+        tickRing(ctx, inner: coreR * 1.72, outer: coreR * 2.28,
+                 count: 24, rotation: t * 0.35, alpha: 0.9, width: 1.6)
+        tickRing(ctx, inner: coreR * 1.22, outer: coreR * 1.62,
+                 count: 12, rotation: -t * 0.55, alpha: 0.8, width: 1.4)
+
+        // the copper coil segments (10 fat glowing blocks, like the reactor ring)
+        let coilCount = 10
+        let coilInner = coreR * 1.78
+        let coilOuter = coreR * 2.24
+        for k in 0..<coilCount {
+            let a0 = t * 0.22 + CGFloat(k) * (2 * .pi / CGFloat(coilCount))
+            let span = (2 * .pi / CGFloat(coilCount)) * 0.55
+            let path = CGMutablePath()
+            path.addArc(center: c, radius: coilOuter, startAngle: a0, endAngle: a0 + span,
+                        clockwise: false)
+            path.addArc(center: c, radius: coilInner, startAngle: a0 + span, endAngle: a0,
+                        clockwise: true)
+            path.closeSubpath()
+            let pulse = 0.55 + 0.45 * abs(sin(t * (1.4 + 2.0 * level) + CGFloat(k) * 0.6))
+            ctx.saveGState()
+            ctx.addPath(path)
+            ctx.setFillColor(cBlue.copy(alpha: 0.18 + 0.42 * pulse) ?? cBlue)
+            ctx.setShadow(offset: .zero, blur: 8 + 6 * level,
+                          color: cBlue.copy(alpha: 0.85) ?? cBlue)
+            ctx.fillPath()
+            ctx.restoreGState()
+        }
+
+        // small marker dots between the coil teeth
+        for k in 0..<24 {
+            let a = t * 0.35 + CGFloat(k) * (2 * .pi / 24) + (.pi / 24)
+            let p = CGPoint(x: c.x + cos(a) * coreR * 2.02, y: c.y + sin(a) * coreR * 2.02)
+            dot(ctx, at: p, radius: 1.1, alpha: 0.5, glow: 3)
+        }
+
+        // orbiting nodes on the outer ring
+        for k in 0..<4 {
+            let a = -t * 1.1 + CGFloat(k) * (2 * .pi / 4)
+            let r = coreR * 3.05
+            let p = CGPoint(x: c.x + cos(a) * r, y: c.y + sin(a) * r)
+            let s: CGFloat = 2.2 + 1.0 * level
+            ctx.saveGState()
+            ctx.setFillColor(cPale)
+            ctx.setShadow(offset: .zero, blur: 7, color: cBlue)
+            ctx.fillEllipse(in: CGRect(x: p.x - s, y: p.y - s, width: s * 2, height: s * 2))
+            ctx.restoreGState()
+        }
+
+        // triangular Mark II core rotating inside the coil ring
+        triangleCore(ctx, r: coreR * 1.12, rotation: t * 0.18, width: 1.4, alpha: 0.85)
+
+        // bright inner ring (the "eye")
+        ctx.saveGState()
+        ctx.setStrokeColor(cPale.copy(alpha: 0.9) ?? cPale)
+        ctx.setLineWidth(2.0)
+        ctx.setShadow(offset: .zero, blur: 10 + 6 * level, color: cBlue)
+        ctx.addArc(center: c, radius: coreR * 1.02, startAngle: 0, endAngle: .pi * 2,
+                   clockwise: false)
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        // white-hot core with glow + specular highlight — driven by the live
+        // spectrum: low bands swell the core, the band mix bends the glow
+        let lowE = (bandsSmooth[0] + bandsSmooth[1] + bandsSmooth[2]) / 3
+        let midE = (bandsSmooth[3] + bandsSmooth[4]) / 2
+        let highE = (bandsSmooth[5] + bandsSmooth[6] + bandsSmooth[7]) / 3
+        let energy = min(1.0, max(lowE * 1.3, midE * 1.1, highE * 0.9, micLevel * 1.5))
+        let pulse = 0.86 + 0.14 * sin(t * (2.4 + 3.0 * level))
+        let cr = coreR * (0.80 + 0.30 * energy) * pulse
+        let space = CGColorSpaceCreateDeviceRGB()
+        let coreColors = [
+            CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0),
+            CGColor(red: 0.85, green: 0.98, blue: 1.0, alpha: 0.85),
+            CGColor(red: 0.45, green: 0.85, blue: 1.0, alpha: 0.0),
+        ] as CFArray
+        if let g = CGGradient(colorsSpace: space, colors: coreColors, locations: [0, 0.5, 1]) {
+            ctx.saveGState()
+            ctx.drawRadialGradient(g, startCenter: c, startRadius: 0,
+                                   endCenter: c, endRadius: cr * (1.7 + 0.6 * energy), options: [])
+            ctx.restoreGState()
+        }
+
+        // spectrum petals: 8 bars radiating from the core, one per band
+        for i in 0..<8 {
+            let v = bandsSmooth[i]
+            let a = t * 0.4 + CGFloat(i) * (2 * .pi / 8)
+            let r0 = cr * 1.15
+            let r1 = r0 + (coreR * 0.20) + v * coreR * 0.55
+            ctx.saveGState()
+            ctx.setLineCap(.round)
+            ctx.setLineWidth(1.8 + 1.6 * v)
+            ctx.setStrokeColor(cBlue.copy(alpha: 0.35 + 0.55 * v) ?? cBlue)
+            ctx.setShadow(offset: .zero, blur: 5 + 8 * v, color: cBlue)
+            ctx.move(to: CGPoint(x: c.x + cos(a) * r0, y: c.y + sin(a) * r0))
+            ctx.addLine(to: CGPoint(x: c.x + cos(a) * r1, y: c.y + sin(a) * r1))
+            ctx.strokePath()
+            ctx.restoreGState()
+        }
+        ctx.saveGState()
+        ctx.setFillColor(CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.95))
+        ctx.setShadow(offset: .zero, blur: 14, color: cBlue)
+        ctx.fillEllipse(in: CGRect(x: c.x - cr, y: c.y - cr, width: cr * 2, height: cr * 2))
+        ctx.restoreGState()
+
+        // specular dot for depth
+        ctx.saveGState()
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.9))
+        ctx.fillEllipse(in: CGRect(x: c.x - cr * 0.42, y: c.y + cr * 0.30,
+                                   width: cr * 0.5, height: cr * 0.5))
+        ctx.restoreGState()
+    }
+
+    func drawLabel(_ ctx: CGContext) {
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+            .foregroundColor: NSColor(calibratedRed: 0.72, green: 0.93, blue: 1.0, alpha: 1.0),
+            .kern: 2.6,
+        ]
+        let str = NSAttributedString(string: "J.A.R.V.I.S.", attributes: attrs)
+        let size = str.size()
+        let origin = NSPoint(x: (bounds.width - size.width) / 2, y: 14)
+
+        NSGraphicsContext.saveGraphicsState()
+        let shadow = NSShadow()
+        shadow.shadowBlurRadius = 10 + 6 * level
+        shadow.shadowOffset = .zero
+        shadow.shadowColor = NSColor(calibratedRed: 0.35, green: 0.8, blue: 1.0, alpha: 0.95)
+        shadow.set()
+        str.draw(at: origin)
+        NSGraphicsContext.restoreGraphicsState()
+    }
+}
+
+class AppDelegate: NSObject, NSApplicationDelegate {
+    var window: NSWindow!
+    var view: ReactorView!
+    var timer: Timer?
+    var visible = false
+    var lastTick = CFAbsoluteTimeGetCurrent()
+
+    func applicationDidFinishLaunching(_ n: Notification) {
+        let screen = NSScreen.main!
+        let rect = NSRect(x: screen.frame.midX - pillW / 2,
+                          y: screen.frame.midY - pillH / 2,
+                          width: pillW, height: pillH)
+
+        window = NSWindow(contentRect: rect, styleMask: [.borderless],
+                          backing: .buffered, defer: false)
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = false
+        window.level = .statusBar
+        window.ignoresMouseEvents = true
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+
+        view = ReactorView(frame: NSRect(x: 0, y: 0, width: pillW, height: pillH))
+        view.wantsLayer = true
+        window.contentView = view
+        window.orderOut(nil)
+
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { _ in
+            self.tick()
+        }
+        RunLoop.current.add(timer!, forMode: .common)
+    }
+
+    func tick() {
+        let now = CFAbsoluteTimeGetCurrent()
+        let dt = CGFloat(min(max(now - lastTick, 0), 0.1))
+        lastTick = now
+
+        let speaking = fileExists(flagPath)
+        let waiting = fileExists(waitPath)
+        let show = speaking || waiting
+
+        if show && !visible {
+            visible = true
+            window.orderFrontRegardless()
+        } else if !show && visible {
+            visible = false
+            window.orderOut(nil)
+        }
+        guard visible else { return }
+
+        view.loadSpectrum()
+        for i in 0..<8 {
+            view.bandsSmooth[i] += (view.bands[i] - view.bandsSmooth[i]) * min(1, dt * 14)
+        }
+        view.intensity = speaking ? 1.0 : 0.35
+        view.level += (view.intensity - view.level) * min(1, dt * 6)
+        view.t += dt * (0.55 + 1.5 * view.level)
+        view.needsDisplay = true
+    }
+}
+
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let delegate = AppDelegate()
+app.delegate = delegate
+app.run()
+hotkey.swift
+import Cocoa
+import Carbon.HIToolbox
+
+// Global ⌘J hotkey — activates Jarvis without saying the wake word.
+// On press it touches ~/.openjarvis/voice-loop/hotkey.flag, which the voice
+// loop notices on its next listen cycle (showing the reactor pill and
+// accepting the next utterance without needing the wake word).
+
+let flagPath = NSString(string: "~/.openjarvis/voice-loop/hotkey.flag").expandingTildeInPath
+
+class AppDelegate: NSObject, NSApplicationDelegate {
+    var hotKeyRef: EventHotKeyRef?
+    var handler: EventHandlerRef?
+
+    func applicationDidFinishLaunching(_ n: Notification) {
+        var hotKeyID = EventHotKeyID(signature: OSType(0x4A525653), id: 1)  // 'JRVS'
+        let modifiers: UInt32 = UInt32(cmdKey)
+        let keyCode: UInt32 = UInt32(kVK_ANSI_J)
+
+        let status = RegisterEventHotKey(keyCode, modifiers, hotKeyID,
+                                         GetApplicationEventTarget(), 0, &hotKeyRef)
+        if status != noErr {
+            NSLog("hotkey register failed: \(status)")
+            return
+        }
+
+        var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
+                                      eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetApplicationEventTarget(), { _, event, _ -> OSStatus in
+            var hkID = EventHotKeyID()
+            GetEventParameter(event, EventParamName(kEventParamDirectObject),
+                              EventParamType(typeEventHotKeyID), nil,
+                              MemoryLayout<EventHotKeyID>.size, nil, &hkID)
+            if hkID.id == 1 {
+                FileManager.default.createFile(atPath: flagPath, contents: nil)
+            }
+            return noErr
+        }, 1, &eventType, nil, &handler)
+    }
+}
+
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let delegate = AppDelegate()
+app.delegate = delegate
+app.run()
+jarvis-voice-ctl.sh
+#!/usr/bin/env bash
+# jarvis-voice start|stop|status|log
+set -u
+DIR="$HOME/.openjarvis/voice-loop"
+PY="$HOME/.openjarvis/.venv/bin/python"
+PIDF="$DIR/voice.pid"
+case "${1:-status}" in
+  start)
+    if [[ -f "$PIDF" ]] && kill -0 "$(cat "$PIDF")" 2>/dev/null; then echo "already running (pid $(cat "$PIDF"))"; exit 0; fi
+    nohup "$PY" "$DIR/jarvis-voice.py" >> "$DIR/voice.log" 2>&1 &
+    echo $! > "$PIDF"; echo "started (pid $(cat "$PIDF")) — log: $DIR/voice.log" ;;
+  stop)
+    if [[ -f "$PIDF" ]]; then kill "$(cat "$PIDF")" 2>/dev/null && echo "stopped"; rm -f "$PIDF"; else pkill -f jarvis-voice.py && echo stopped || echo "not running"; fi ;;
+  status)
+    if [[ -f "$PIDF" ]] && kill -0 "$(cat "$PIDF")" 2>/dev/null; then echo "running (pid $(cat "$PIDF"))"; else echo "not running"; fi ;;
+  log) tail -n 40 "$DIR/voice.log" ;;
+  *) echo "usage: jarvis-voice start|stop|status|log" ;;
+esac
+ai.openjarvis.voice.plist
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>ai.openjarvis.voice</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/bunyodrustamov/.openjarvis/.venv/bin/python</string>
+    <string>/Users/bunyodrustamov/.openjarvis/voice-loop/jarvis-voice.py</string>
+  </array>
+  <key>WorkingDirectory</key><string>/Users/bunyodrustamov/.openjarvis/voice-loop</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>/Users/bunyodrustamov/.openjarvis/voice-loop/voice.log</string>
+  <key>StandardErrorPath</key><string>/Users/bunyodrustamov/.openjarvis/voice-loop/voice.log</string>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
+</dict>
+</plist>
+ai.openjarvis.pill.plist
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>ai.openjarvis.pill</string>
+  <key>ProgramArguments</key>
+  <array><string>/Users/bunyodrustamov/.openjarvis/voice-loop/notch_pill</string></array>
+  <key>WorkingDirectory</key><string>/Users/bunyodrustamov/.openjarvis/voice-loop</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>/Users/bunyodrustamov/.openjarvis/voice-loop/pill.log</string>
+  <key>StandardErrorPath</key><string>/Users/bunyodrustamov/.openjarvis/voice-loop/pill.log</string>
+</dict>
+</plist>
+ai.openjarvis.freq.plist
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>ai.openjarvis.freq</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/bunyodrustamov/.openjarvis/.venv/bin/python</string>
+    <string>/Users/bunyodrustamov/.openjarvis/voice-loop/freq_tap.py</string>
+  </array>
+  <key>WorkingDirectory</key><string>/Users/bunyodrustamov/.openjarvis/voice-loop</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>/Users/bunyodrustamov/.openjarvis/voice-loop/freq.log</string>
+  <key>StandardErrorPath</key><string>/Users/bunyodrustamov/.openjarvis/voice-loop/freq.log</string>
+</dict>
+</plist>
+ai.openjarvis.hotkey.plist
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>ai.openjarvis.hotkey</string>
+  <key>ProgramArguments</key>
+  <array><string>/Users/bunyodrustamov/.openjarvis/voice-loop/jarvis_hotkey</string></array>
+  <key>WorkingDirectory</key><string>/Users/bunyodrustamov/.openjarvis/voice-loop</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>/Users/bunyodrustamov/.openjarvis/voice-loop/hotkey.log</string>
+  <key>StandardErrorPath</key><string>/Users/bunyodrustamov/.openjarvis/voice-loop/hotkey.log</string>
+</dict>
+</plist>
